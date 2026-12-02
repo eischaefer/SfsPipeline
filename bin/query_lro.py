@@ -69,12 +69,16 @@ import argparse
 import json
 import math
 import os
-import re
 import subprocess
 import sys
 import time
 import urllib.parse
 import urllib.request
+
+import pyproj
+import shapely
+import shapely.errors
+import shapely.ops
 
 ODE_URL = "https://oderest.rsl.wustl.edu/live2/"
 USER_AGENT = "NASA-SfS-Analysis/1.0"
@@ -152,131 +156,215 @@ def get_dem_bounds(dem_path, margin_km=0.0):
 
   return minlat, maxlat, westlon, eastlon
 
-def dem_boundary_lonlat(dem_path, per_edge=16):
-  """(lon, lat) points along the four edges of a DEM's extent, on the lunar
-  sphere, for drawing the extent in a polar projection."""
+def ode_polar_crs(south: bool) -> pyproj.CRS:
+  """
+  Return the CRS of ODE's polar footprints.
+
+  ODE gives each product's footprint near the south pole as
+  ``Footprint_SP_geometry`` and near the north pole as
+  ``Footprint_NP_geometry``, in meters of a spherical polar
+  stereographic projection with central meridian 0 and a scale
+  factor of 1 at the pole.
+
+  Parameters
+  ----------
+  south : bool
+      True for the south pole, False for the north pole.
+
+  Returns
+  -------
+  pyproj.CRS
+      The polar stereographic CRS on the lunar sphere.
+
+  Examples
+  --------
+  A point 1 degree from the south pole, at longitude 90 degrees east,
+  lies about 30.3 km along the positive x axis:
+
+  >>> lonlat = pyproj.CRS.from_proj4(
+  ...   f"+proj=longlat +R={MOON_RADIUS_METERS:.0f} +no_defs")
+  >>> to_south = pyproj.Transformer.from_crs(
+  ...   lonlat, ode_polar_crs(True), always_xy=True)
+  >>> [round(v) for v in to_south.transform(90.0, -89.0)]
+  [30324, 0]
+
+  Near the north pole, longitude 180 degrees lies along the positive
+  y axis:
+
+  >>> to_north = pyproj.Transformer.from_crs(
+  ...   lonlat, ode_polar_crs(False), always_xy=True)
+  >>> [round(v) for v in to_north.transform(180.0, 89.0)]
+  [0, 30324]
+  """
+  lat_0 = -90 if south else 90
+  return pyproj.CRS.from_proj4(
+    f"+proj=stere +lat_0={lat_0} +lon_0=0 +R={MOON_RADIUS_METERS:.0f} +units=m +no_defs")
+
+def area_polygon(bounds: tuple[float, float, float, float], src_crs: pyproj.CRS,
+                 south: bool, margin_km: float = 0.0) -> shapely.Polygon:
+  """
+  Return a rectangle given in any CRS as a polygon in ODE's polar CRS.
+
+  The rectangle's edges are densified before the transformation, so
+  that the polygon follows them wherever they curve in the polar
+  projection. An envelope (the bounding box of the transformed
+  rectangle) would be exact only for a rectangle whose CRS is ODE's
+  polar CRS itself; this polygon is exact in every case, for example
+  for a DEM in a projection with a scale factor other than 1.
+
+  Parameters
+  ----------
+  bounds : tuple of float
+      ``(xmin, ymin, xmax, ymax)`` of the rectangle, in the units of
+      `src_crs` (degrees of longitude and latitude for a geographic
+      CRS).
+  src_crs : pyproj.CRS
+      The CRS of `bounds`.
+  south : bool
+      True to return the polygon in ODE's south polar CRS, False for
+      its north polar CRS.
+  margin_km : float, optional
+      Distance in kilometers, measured in the polar CRS, by which to
+      grow the polygon on every side (default: 0.0).
+
+  Returns
+  -------
+  shapely.Polygon
+      The rectangle in ODE's polar CRS, in meters.
+
+  See Also
+  --------
+  ode_polar_crs : The polar CRS.
+
+  Examples
+  --------
+  A rectangle already in ODE's south polar CRS comes back unchanged,
+  apart from the densified edges:
+
+  >>> polar = ode_polar_crs(True)
+  >>> window = (-28869.5, -10760.5, -21432.5, -3323.5)
+  >>> area = area_polygon(window, polar, True)
+  >>> area.bounds
+  (-28869.5, -10760.5, -21432.5, -3323.5)
+
+  A margin grows it by that many meters on every side:
+
+  >>> area_polygon(window, polar, True, margin_km=1.0).bounds
+  (-29869.5, -11760.5, -20432.5, -2323.5)
+
+  The longitude and latitude box that ODE's box search would use for
+  that window covers a much larger area in the polar projection:
+
+  >>> lonlat = pyproj.CRS.from_proj4(
+  ...   f"+proj=longlat +R={MOON_RADIUS_METERS:.0f} +no_defs")
+  >>> box = (-116.6596, -89.2848, -96.5671, -88.9840)
+  >>> [round(v) for v in area_polygon(box, lonlat, True).bounds]
+  [-30607, -13824, -19382, -2480]
+  """
+  xmin, ymin, xmax, ymax = bounds
+  rectangle = shapely.box(xmin, ymin, xmax, ymax)
+  # 256 points per edge keep the densified edges within a small fraction
+  # of a meter of the true curve for a site-sized area.
+  step = max(xmax - xmin, ymax - ymin) / 256.0
+  dense = shapely.segmentize(rectangle, step)
+  to_polar = pyproj.Transformer.from_crs(src_crs, ode_polar_crs(south), always_xy=True)
+  polygon = shapely.ops.transform(to_polar.transform, dense)
+  if margin_km > 0.0:
+    polygon = polygon.buffer(margin_km * 1000.0, join_style="mitre")
+  return polygon
+
+def dem_extent(dem_path: str) -> tuple[tuple[float, float, float, float], pyproj.CRS]:
+  """
+  Return a DEM's extent and CRS, from ``gdalinfo -json``.
+
+  Parameters
+  ----------
+  dem_path : str
+      Path of a georeferenced DEM that GDAL can read.
+
+  Returns
+  -------
+  bounds : tuple of float
+      ``(xmin, ymin, xmax, ymax)`` of the DEM's outer pixel edges, in
+      the units of its CRS.
+  crs : pyproj.CRS
+      The DEM's CRS.
+
+  Raises
+  ------
+  RuntimeError
+      If ``gdalinfo`` fails, or the DEM has no CRS.
+
+  Examples
+  --------
+  >>> import tempfile
+  >>> path = tempfile.mkdtemp() + "/site.tif"
+  >>> _ = subprocess.run(
+  ...   ["gdal_create", "-of", "GTiff", "-outsize", "10", "10",
+  ...    "-a_srs", "+proj=stere +lat_0=-90 +lon_0=0 +R=1737400",
+  ...    "-a_ullr", "-28869.5", "-3323.5", "-21432.5", "-10760.5",
+  ...    path], check=True)
+  >>> bounds, crs = dem_extent(path)
+  >>> bounds
+  (-28869.5, -10760.5, -21432.5, -3323.5)
+  >>> crs.equals(ode_polar_crs(True), ignore_axis_order=True)
+  True
+  """
   res = subprocess.run(["gdalinfo", "-json", dem_path], stdout=subprocess.PIPE,
                        stderr=subprocess.PIPE, universal_newlines=True)
   if res.returncode != 0:
     raise RuntimeError(f"gdalinfo failed on {dem_path}: {res.stderr}")
   info = json.loads(res.stdout)
-  gt = info["geoTransform"]
-  w, h = info["size"]
-  srs = info.get("coordinateSystem", {}).get("wkt", "")
-  pix = []
-  for i in range(per_edge + 1):
-    f = i / per_edge
-    pix += [(f * w, 0), (f * w, h), (0, f * h), (w, f * h)]
-  native = [(gt[0] + c * gt[1] + r * gt[2], gt[3] + c * gt[4] + r * gt[5]) for c, r in pix]
-  t_res = subprocess.run(
-    ["gdaltransform", "-s_srs", srs, "-t_srs", f"+proj=latlong +R={MOON_RADIUS_METERS} +no_defs"],
-    input="\n".join(f"{x} {y}" for x, y in native), stdout=subprocess.PIPE,
-    stderr=subprocess.PIPE, universal_newlines=True)
-  if t_res.returncode != 0:
-    raise RuntimeError(f"gdaltransform failed: {t_res.stderr}")
-  pts = []
-  for line in t_res.stdout.strip().splitlines():
-    tokens = line.split()
-    if len(tokens) >= 2:
-      pts.append((float(tokens[0]), float(tokens[1])))
-  return pts
+  wkt = info.get("coordinateSystem", {}).get("wkt", "")
+  if not wkt:
+    raise RuntimeError(f"No coordinateSystem found for {dem_path}")
+  corners = info["cornerCoordinates"]
+  xs = [corners[k][0] for k in ("upperLeft", "lowerLeft", "upperRight", "lowerRight")]
+  ys = [corners[k][1] for k in ("upperLeft", "lowerLeft", "upperRight", "lowerRight")]
+  return (min(xs), min(ys), max(xs), max(ys)), pyproj.CRS.from_wkt(wkt)
 
-def polar_xy(lat, lon, south):
-  """Spherical polar stereographic x, y in meters (true scale at the pole,
-  central meridian 0), the projection of ODE's Footprint_SP_geometry and
-  Footprint_NP_geometry, i.e. +proj=stere +lat_0=-90 (or 90) +lon_0=0
-  +R=1737400.
-
-  >>> x, y = polar_xy(-90.0, 0.0, True)
-  >>> round(x, 6), round(y, 6)
-  (0.0, 0.0)
-  >>> x, y = polar_xy(-89.0, 90.0, True)
-  >>> round(x), round(y)
-  (30324, 0)
-  >>> x, y = polar_xy(89.0, 180.0, False)
-  >>> round(x), round(y)
-  (0, 30324)
+def footprint_overlaps(wkt: str, area: shapely.Polygon) -> bool | None:
   """
-  phi = math.radians(lat)
-  lam = math.radians(lon)
-  if south:
-    rho = 2.0 * MOON_RADIUS_METERS * math.tan(math.pi / 4.0 + phi / 2.0)
-    return rho * math.sin(lam), rho * math.cos(lam)
-  rho = 2.0 * MOON_RADIUS_METERS * math.tan(math.pi / 4.0 - phi / 2.0)
-  return rho * math.sin(lam), -rho * math.cos(lam)
+  Return whether a footprint given as WKT overlaps an area.
 
-def polar_box(lonlat_points, south, margin_km=0.0):
-  """Bounding box (xmin, xmax, ymin, ymax) in polar stereographic meters of
-  points given as (lon, lat), grown by margin_km on each side."""
-  xy = [polar_xy(lat, lon, south) for lon, lat in lonlat_points]
-  m = margin_km * 1000.0
-  return (min(x for x, _ in xy) - m, max(x for x, _ in xy) + m,
-          min(y for _, y in xy) - m, max(y for _, y in xy) + m)
+  Parameters
+  ----------
+  wkt : str
+      The footprint as a WKT ``POLYGON`` or ``MULTIPOLYGON``, in the
+      CRS of `area`; may be empty.
+  area : shapely.Polygon
+      The area.
 
-def wkt_rings(wkt):
-  """Each ring of a WKT POLYGON or MULTIPOLYGON as a list of (x, y).
+  Returns
+  -------
+  bool or None
+      True if the footprint and the area share at least one point,
+      False if not, and None if `wkt` is empty or cannot be read.
 
-  >>> wkt_rings("POLYGON ((0 0, 2 0, 2 2, 0 0))")
-  [[(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 0.0)]]
-  >>> len(wkt_rings("MULTIPOLYGON (((0 0, 1 0, 1 1, 0 0)), ((5 5, 6 5, 6 6, 5 5)))"))
-  2
+  Examples
+  --------
+  >>> area = shapely.box(0, 0, 10, 10)
+  >>> footprint_overlaps("POLYGON ((5 5, 20 5, 20 20, 5 20, 5 5))", area)
+  True
+  >>> footprint_overlaps("POLYGON ((11 0, 12 0, 12 10, 11 10, 11 0))", area)
+  False
+
+  Coordinates in exponent notation are read as numbers:
+
+  >>> footprint_overlaps("POLYGON ((1E-4 0, 1 0, 1 1, 0 1, 1E-4 0))", area)
+  True
+  >>> footprint_overlaps("", area) is None
+  True
   """
-  rings = []
-  for body in re.findall(r"\(([^()]+)\)", wkt or ""):
-    pts = []
-    for pair in body.split(","):
-      tokens = pair.split()
-      if len(tokens) >= 2:
-        pts.append((float(tokens[0]), float(tokens[1])))
-    if len(pts) >= 3:
-      rings.append(pts)
-  return rings
-
-def _segments_cross(a, b, c, d):
-  """True if the closed segments ab and cd intersect."""
-  def orient(p, q, r):
-    v = (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
-    return (v > 0) - (v < 0)
-  def on_seg(p, q, r):
-    return (min(p[0], r[0]) <= q[0] <= max(p[0], r[0]) and
-            min(p[1], r[1]) <= q[1] <= max(p[1], r[1]))
-  o1, o2, o3, o4 = orient(a, b, c), orient(a, b, d), orient(c, d, a), orient(c, d, b)
-  if o1 != o2 and o3 != o4:
-    return True
-  return ((o1 == 0 and on_seg(a, c, b)) or (o2 == 0 and on_seg(a, d, b)) or
-          (o3 == 0 and on_seg(c, a, d)) or (o4 == 0 and on_seg(c, b, d)))
-
-def _inside(pt, ring):
-  """Ray-casting point-in-polygon test."""
-  x, y = pt
-  inside = False
-  for i in range(len(ring)):
-    (x1, y1), (x2, y2) = ring[i], ring[i - 1]
-    if (y1 > y) != (y2 > y) and x < x1 + (y - y1) * (x2 - x1) / (y2 - y1):
-      inside = not inside
-  return inside
-
-def ring_meets_box(ring, box):
-  """True if the polygon ring and the box (xmin, xmax, ymin, ymax) overlap.
-
-  >>> sq = [(0, 0), (10, 0), (10, 10), (0, 10), (0, 0)]
-  >>> ring_meets_box(sq, (2, 3, 2, 3)), ring_meets_box(sq, (5, 20, 5, 20))
-  (True, True)
-  >>> ring_meets_box(sq, (-5, 15, -5, 15)), ring_meets_box(sq, (11, 12, 0, 10))
-  (True, False)
-  """
-  xmin, xmax, ymin, ymax = box
-  if (max(x for x, _ in ring) < xmin or min(x for x, _ in ring) > xmax or
-      max(y for _, y in ring) < ymin or min(y for _, y in ring) > ymax):
-    return False
-  if any(xmin <= x <= xmax and ymin <= y <= ymax for x, y in ring):
-    return True
-  corners = [(xmin, ymin), (xmax, ymin), (xmax, ymax), (xmin, ymax)]
-  if any(_inside(c, ring) for c in corners):
-    return True
-  edges = list(zip(corners, corners[1:] + corners[:1]))
-  return any(_segments_cross(ring[i - 1], ring[i], c, d)
-             for i in range(1, len(ring)) for c, d in edges)
+  if not wkt:
+    return None
+  try:
+    footprint = shapely.from_wkt(wkt)
+  except shapely.errors.GEOSException:
+    return None
+  if footprint is None or footprint.is_empty:
+    return None
+  return footprint.intersects(area)
 
 def query_ode_products(minlat, maxlat, westlon, eastlon,
                        pt="EDRNAC4",
@@ -501,36 +589,29 @@ def main():
     # ring wide enough to hold a whole image returns every product that covers
     # the area; the products' polar footprints then select those that do.
     if args.dem:
-      pts = dem_boundary_lonlat(args.dem)
-      box = polar_box(pts, south, margin_km=args.margin_km)
+      bounds, src_crs = dem_extent(args.dem)
     else:
       lat0, lat1, lon0, lon1 = args.lat_lon
-      n = 16
-      pts = []
-      for i in range(n + 1):
-        f = i / n
-        lon = lon0 + f * (lon1 - lon0)
-        lat = lat0 + f * (lat1 - lat0)
-        pts += [(lon, lat0), (lon, lat1), (lon0, lat), (lon1, lat)]
-      box = polar_box(pts, south)
+      bounds = (lon0, lat0, lon1, lat1)
+      src_crs = pyproj.CRS.from_proj4(f"+proj=longlat +R={MOON_RADIUS_METERS:.0f} +no_defs")
+    area = area_polygon(bounds, src_crs, south, margin_km=args.margin_km if args.dem else 0.0)
     if south:
       qmin, qmax = -90.0, min(0.0, maxlat + args.polar_ring_deg)
     else:
       qmin, qmax = max(0.0, minlat - args.polar_ring_deg), 90.0
     print(f"Polar search: ring lat [{qmin:.4f}, {qmax:.4f}], all longitudes; keeping products whose "
           f"{'south' if south else 'north'} polar footprint overlaps "
-          f"x [{box[0]:.1f}, {box[1]:.1f}] m, y [{box[2]:.1f}, {box[3]:.1f}] m")
+          f"x [{area.bounds[0]:.1f}, {area.bounds[2]:.1f}] m, y [{area.bounds[1]:.1f}, {area.bounds[3]:.1f}] m")
     ring = query_ode_products(minlat=qmin, maxlat=qmax, westlon=0.0, eastlon=360.0,
                               limit=max(args.limit, 1000), max_products=0, **filters)
     key = "footprint_sp" if south else "footprint_np"
     products = []
     no_footprint = 0
     for p in ring:
-      rings = wkt_rings(p[key])
-      if not rings:
+      overlaps = footprint_overlaps(p[key], area)
+      if overlaps is None:
         no_footprint += 1
-        continue
-      if any(ring_meets_box(r, box) for r in rings):
+      elif overlaps:
         products.append(p)
     print(f"Polar search: {len(products)} of {len(ring)} ring products overlap the area"
           + (f"; {no_footprint} had no polar footprint and were skipped" if no_footprint else ""))

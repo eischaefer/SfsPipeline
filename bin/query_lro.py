@@ -37,6 +37,13 @@
 #       ODE pagination limit per request (default: 100).
 #   --max-products N
 #       Cap total number of retrieved products (default: 0 = unlimited).
+#   --polar-ring-deg DEG
+#       When the whole area lies poleward of 80 degrees, query a full ring of latitude
+#       from the pole to DEG degrees equatorward of the area, and keep the products
+#       whose polar stereographic footprint overlaps the area (default: 4.0). ODE's
+#       plain box search misses most products near a pole.
+#   --no-polar-search
+#       Use ODE's plain box search even near a pole.
 #   --output-urls FILE
 #       Path to write direct .IMG download URLs (1 per line, for download_all.sh).
 #   --output-products FILE
@@ -62,6 +69,7 @@ import argparse
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import time
@@ -144,6 +152,132 @@ def get_dem_bounds(dem_path, margin_km=0.0):
 
   return minlat, maxlat, westlon, eastlon
 
+def dem_boundary_lonlat(dem_path, per_edge=16):
+  """(lon, lat) points along the four edges of a DEM's extent, on the lunar
+  sphere, for drawing the extent in a polar projection."""
+  res = subprocess.run(["gdalinfo", "-json", dem_path], stdout=subprocess.PIPE,
+                       stderr=subprocess.PIPE, universal_newlines=True)
+  if res.returncode != 0:
+    raise RuntimeError(f"gdalinfo failed on {dem_path}: {res.stderr}")
+  info = json.loads(res.stdout)
+  gt = info["geoTransform"]
+  w, h = info["size"]
+  srs = info.get("coordinateSystem", {}).get("wkt", "")
+  pix = []
+  for i in range(per_edge + 1):
+    f = i / per_edge
+    pix += [(f * w, 0), (f * w, h), (0, f * h), (w, f * h)]
+  native = [(gt[0] + c * gt[1] + r * gt[2], gt[3] + c * gt[4] + r * gt[5]) for c, r in pix]
+  t_res = subprocess.run(
+    ["gdaltransform", "-s_srs", srs, "-t_srs", f"+proj=latlong +R={MOON_RADIUS_METERS} +no_defs"],
+    input="\n".join(f"{x} {y}" for x, y in native), stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE, universal_newlines=True)
+  if t_res.returncode != 0:
+    raise RuntimeError(f"gdaltransform failed: {t_res.stderr}")
+  pts = []
+  for line in t_res.stdout.strip().splitlines():
+    tokens = line.split()
+    if len(tokens) >= 2:
+      pts.append((float(tokens[0]), float(tokens[1])))
+  return pts
+
+def polar_xy(lat, lon, south):
+  """Spherical polar stereographic x, y in meters (true scale at the pole,
+  central meridian 0), the projection of ODE's Footprint_SP_geometry and
+  Footprint_NP_geometry, i.e. +proj=stere +lat_0=-90 (or 90) +lon_0=0
+  +R=1737400.
+
+  >>> x, y = polar_xy(-90.0, 0.0, True)
+  >>> round(x, 6), round(y, 6)
+  (0.0, 0.0)
+  >>> x, y = polar_xy(-89.0, 90.0, True)
+  >>> round(x), round(y)
+  (30324, 0)
+  >>> x, y = polar_xy(89.0, 180.0, False)
+  >>> round(x), round(y)
+  (0, 30324)
+  """
+  phi = math.radians(lat)
+  lam = math.radians(lon)
+  if south:
+    rho = 2.0 * MOON_RADIUS_METERS * math.tan(math.pi / 4.0 + phi / 2.0)
+    return rho * math.sin(lam), rho * math.cos(lam)
+  rho = 2.0 * MOON_RADIUS_METERS * math.tan(math.pi / 4.0 - phi / 2.0)
+  return rho * math.sin(lam), -rho * math.cos(lam)
+
+def polar_box(lonlat_points, south, margin_km=0.0):
+  """Bounding box (xmin, xmax, ymin, ymax) in polar stereographic meters of
+  points given as (lon, lat), grown by margin_km on each side."""
+  xy = [polar_xy(lat, lon, south) for lon, lat in lonlat_points]
+  m = margin_km * 1000.0
+  return (min(x for x, _ in xy) - m, max(x for x, _ in xy) + m,
+          min(y for _, y in xy) - m, max(y for _, y in xy) + m)
+
+def wkt_rings(wkt):
+  """Each ring of a WKT POLYGON or MULTIPOLYGON as a list of (x, y).
+
+  >>> wkt_rings("POLYGON ((0 0, 2 0, 2 2, 0 0))")
+  [[(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 0.0)]]
+  >>> len(wkt_rings("MULTIPOLYGON (((0 0, 1 0, 1 1, 0 0)), ((5 5, 6 5, 6 6, 5 5)))"))
+  2
+  """
+  rings = []
+  for body in re.findall(r"\(([^()]+)\)", wkt or ""):
+    pts = []
+    for pair in body.split(","):
+      tokens = pair.split()
+      if len(tokens) >= 2:
+        pts.append((float(tokens[0]), float(tokens[1])))
+    if len(pts) >= 3:
+      rings.append(pts)
+  return rings
+
+def _segments_cross(a, b, c, d):
+  """True if the closed segments ab and cd intersect."""
+  def orient(p, q, r):
+    v = (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+    return (v > 0) - (v < 0)
+  def on_seg(p, q, r):
+    return (min(p[0], r[0]) <= q[0] <= max(p[0], r[0]) and
+            min(p[1], r[1]) <= q[1] <= max(p[1], r[1]))
+  o1, o2, o3, o4 = orient(a, b, c), orient(a, b, d), orient(c, d, a), orient(c, d, b)
+  if o1 != o2 and o3 != o4:
+    return True
+  return ((o1 == 0 and on_seg(a, c, b)) or (o2 == 0 and on_seg(a, d, b)) or
+          (o3 == 0 and on_seg(c, a, d)) or (o4 == 0 and on_seg(c, b, d)))
+
+def _inside(pt, ring):
+  """Ray-casting point-in-polygon test."""
+  x, y = pt
+  inside = False
+  for i in range(len(ring)):
+    (x1, y1), (x2, y2) = ring[i], ring[i - 1]
+    if (y1 > y) != (y2 > y) and x < x1 + (y - y1) * (x2 - x1) / (y2 - y1):
+      inside = not inside
+  return inside
+
+def ring_meets_box(ring, box):
+  """True if the polygon ring and the box (xmin, xmax, ymin, ymax) overlap.
+
+  >>> sq = [(0, 0), (10, 0), (10, 10), (0, 10), (0, 0)]
+  >>> ring_meets_box(sq, (2, 3, 2, 3)), ring_meets_box(sq, (5, 20, 5, 20))
+  (True, True)
+  >>> ring_meets_box(sq, (-5, 15, -5, 15)), ring_meets_box(sq, (11, 12, 0, 10))
+  (True, False)
+  """
+  xmin, xmax, ymin, ymax = box
+  if (max(x for x, _ in ring) < xmin or min(x for x, _ in ring) > xmax or
+      max(y for _, y in ring) < ymin or min(y for _, y in ring) > ymax):
+    return False
+  if any(xmin <= x <= xmax and ymin <= y <= ymax for x, y in ring):
+    return True
+  corners = [(xmin, ymin), (xmax, ymin), (xmax, ymax), (xmin, ymax)]
+  if any(_inside(c, ring) for c in corners):
+    return True
+  edges = list(zip(corners, corners[1:] + corners[:1]))
+  return any(_segments_cross(ring[i - 1], ring[i], c, d)
+             for i in range(1, len(ring)) for c, d in edges)
+
 def query_ode_products(minlat, maxlat, westlon, eastlon,
                        pt="EDRNAC4",
                        min_inc=None, max_inc=None,
@@ -175,18 +309,20 @@ def query_ode_products(minlat, maxlat, westlon, eastlon,
       "offset": str(offset)
     }
 
+    # Parameter names from ODE's REST manual (V2.1.6, Table 7). ODE silently
+    # ignores names it does not know, so a misspelled filter returns everything.
     if min_inc is not None:
-      params["minimumincidenceangle"] = str(min_inc)
+      params["mininangle"] = str(min_inc)
     if max_inc is not None:
-      params["maximumincidenceangle"] = str(max_inc)
+      params["maxinangle"] = str(max_inc)
     if min_em is not None:
-      params["minimumemissionangle"] = str(min_em)
+      params["minemangle"] = str(min_em)
     if max_em is not None:
-      params["maximumemissionangle"] = str(max_em)
+      params["maxemangle"] = str(max_em)
     if start_time is not None:
-      params["observationtimemin"] = str(start_time)
+      params["minobtime"] = str(start_time)
     if stop_time is not None:
-      params["observationtimemax"] = str(stop_time)
+      params["maxobtime"] = str(stop_time)
 
     url = f"{ODE_URL}?{urllib.parse.urlencode(params)}"
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
@@ -256,6 +392,8 @@ def query_ode_products(minlat, maxlat, westlon, eastlon,
           break
 
       item = {
+        "footprint_sp": p.get("Footprint_SP_geometry", ""),
+        "footprint_np": p.get("Footprint_NP_geometry", ""),
         "product_id": prod_id,
         "pdsid": pid,
         "url": img_url,
@@ -321,6 +459,13 @@ def main():
                       help="Query page size (default: 100).")
   parser.add_argument("--max-products", type=int, default=0,
                       help="Maximum products to retrieve (default: 0 for all).")
+  parser.add_argument("--polar-ring-deg", type=float, default=4.0,
+                      help="Near a pole (the whole area poleward of 80 degrees), query ODE for a "
+                           "full ring from the pole to this many degrees equatorward of the area, "
+                           "then keep the products whose polar footprint overlaps the area "
+                           "(default: 4.0; about 120 km, longer than a NAC image).")
+  parser.add_argument("--no-polar-search", action="store_true",
+                      help="Use ODE's plain box search even near a pole.")
 
   parser.add_argument("--output-urls", type=str, default=None,
                       help="Output file for direct .IMG download URLs (feeds into download_all.sh).")
@@ -340,15 +485,62 @@ def main():
   else:
     minlat, maxlat, westlon, eastlon = args.lat_lon
 
-  products = query_ode_products(
-    minlat=minlat, maxlat=maxlat, westlon=westlon, eastlon=eastlon,
-    pt=args.pt,
-    min_inc=args.min_incidence, max_inc=args.max_incidence,
-    min_em=args.min_emission, max_em=args.max_emission,
-    max_res=args.max_resolution,
-    start_time=args.start_time, stop_time=args.stop_time,
-    limit=args.limit, max_products=args.max_products
-  )
+  south = maxlat < -80.0
+  north = minlat > 80.0
+  filters = dict(pt=args.pt,
+                 min_inc=args.min_incidence, max_inc=args.max_incidence,
+                 min_em=args.min_emission, max_em=args.max_emission,
+                 max_res=args.max_resolution,
+                 start_time=args.start_time, stop_time=args.stop_time)
+
+  if (south or north) and not args.no_polar_search:
+    # Near a pole, ODE's box search tests each product's footprint drawn with
+    # straight edges in longitude and latitude, which can lie far from the real
+    # footprint and miss most products that cover the area. A full ring of
+    # latitude from the pole is drawn exactly in longitude and latitude, so a
+    # ring wide enough to hold a whole image returns every product that covers
+    # the area; the products' polar footprints then select those that do.
+    if args.dem:
+      pts = dem_boundary_lonlat(args.dem)
+      box = polar_box(pts, south, margin_km=args.margin_km)
+    else:
+      lat0, lat1, lon0, lon1 = args.lat_lon
+      n = 16
+      pts = []
+      for i in range(n + 1):
+        f = i / n
+        lon = lon0 + f * (lon1 - lon0)
+        lat = lat0 + f * (lat1 - lat0)
+        pts += [(lon, lat0), (lon, lat1), (lon0, lat), (lon1, lat)]
+      box = polar_box(pts, south)
+    if south:
+      qmin, qmax = -90.0, min(0.0, maxlat + args.polar_ring_deg)
+    else:
+      qmin, qmax = max(0.0, minlat - args.polar_ring_deg), 90.0
+    print(f"Polar search: ring lat [{qmin:.4f}, {qmax:.4f}], all longitudes; keeping products whose "
+          f"{'south' if south else 'north'} polar footprint overlaps "
+          f"x [{box[0]:.1f}, {box[1]:.1f}] m, y [{box[2]:.1f}, {box[3]:.1f}] m")
+    ring = query_ode_products(minlat=qmin, maxlat=qmax, westlon=0.0, eastlon=360.0,
+                              limit=max(args.limit, 1000), max_products=0, **filters)
+    key = "footprint_sp" if south else "footprint_np"
+    products = []
+    no_footprint = 0
+    for p in ring:
+      rings = wkt_rings(p[key])
+      if not rings:
+        no_footprint += 1
+        continue
+      if any(ring_meets_box(r, box) for r in rings):
+        products.append(p)
+    print(f"Polar search: {len(products)} of {len(ring)} ring products overlap the area"
+          + (f"; {no_footprint} had no polar footprint and were skipped" if no_footprint else ""))
+    if args.max_products > 0:
+      products = products[:args.max_products]
+  else:
+    products = query_ode_products(
+      minlat=minlat, maxlat=maxlat, westlon=westlon, eastlon=eastlon,
+      limit=args.limit, max_products=args.max_products, **filters
+    )
 
   # Sort by product ID
   products.sort(key=lambda x: x["product_id"])

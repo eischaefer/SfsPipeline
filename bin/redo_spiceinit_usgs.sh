@@ -7,7 +7,8 @@
 #
 # For each product id it:
 #   cp <srcDir>/<id>.cal.echo.cub <outDir>/        (vanilla cub in srcDir untouched)
-#   spiceinit from=<outDir cub> spk=<polar_spk.mk> ck=<polar_ck.mk> web=false
+#   spiceinit from=<outDir cub> spk=<mk> ck=<mk> web=false, where <mk> is
+#     usgs_polar_only.mk if present, else the pair usgs_polar_spk.mk / usgs_polar_ck.mk
 #   isd_generate -k <cub> <cub> --reduction linear -o <cub>.json
 #   patch any scalar distortion coefficient to a one-element list (USGSCSM compat)
 #   cam_test sanity check (non-fatal)
@@ -36,7 +37,8 @@
 #
 # Env overrides (same defaults as prepare_lro_nac.py; set these for your system):
 #   ISISROOT   full ISIS env with spiceinit + isd_generate
-#   ISISDATA   populated ISIS kernel tree, must contain lro_south/usgs_polar_*.mk
+#   ISISDATA   populated ISIS kernel tree, must contain lro_south/usgs_polar_only.mk
+#              (or, failing that, lro_south/usgs_polar_spk.mk and usgs_polar_ck.mk)
 #   ASPROOT    ASP build whose bin/ wrapper runs cam_test
 
 set -u
@@ -62,8 +64,18 @@ export ALESPICEROOT="$ISISDATA"
 export PATH="$ISISROOT/bin:$PATH"
 export LD_LIBRARY_PATH="$ISISROOT/lib:${LD_LIBRARY_PATH:-}"
 
-spk="$ISISDATA/lro_south/usgs_polar_spk.mk"
-ck="$ISISDATA/lro_south/usgs_polar_ck.mk"
+# Prefer the USGS-only meta-kernel, passed as both spk= and ck=, so that a camera
+# either uses USGS's solution or fails to build; fall back to the pair, which also
+# lists the mission's spacecraft kernels, for a kernel tree without it.
+only="$ISISDATA/lro_south/usgs_polar_only.mk"
+if [ -f "$only" ]; then
+  spk="$only"
+  ck="$only"
+else
+  spk="$ISISDATA/lro_south/usgs_polar_spk.mk"
+  ck="$ISISDATA/lro_south/usgs_polar_ck.mk"
+  echo "Note: $only not found; using usgs_polar_spk.mk and usgs_polar_ck.mk."
+fi
 for mk in "$spk" "$ck"; do
   if [ ! -f "$mk" ]; then
     echo "ERROR: USGS polar meta-kernel missing: $mk"

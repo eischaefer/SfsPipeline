@@ -208,8 +208,16 @@ each (replace the `/path/to/isisdata` placeholder with your own `$ISISDATA`).
 The custom USGS polar kernels must be listed last in `KERNELS_TO_LOAD`, so that
 they override the standard mission kernels where they apply.
 
-With that in place, `redo_spiceinit_usgs.sh` invokes `spiceinit` with
-`ck=usgs_polar_ck.mk spk=usgs_polar_spk.mk web=false`, reading the local polar kernels.
+A third meta-kernel, `usgs_polar_only.mk`, lists the same files as the pair minus
+the mission's spacecraft orientation (`moc42r`) and position (`fdf29r`,
+`LRO_*_GRGM900C_L600.BSP`) kernels, plus the leapseconds and lunar radii kernels.
+With it, the spacecraft's orientation and position can come only from USGS's
+solution, so an image that USGS's kernels do not cover fails to get a registered
+camera instead of silently getting one from the mission's kernels. Where it is in
+`$ISISDATA/lro_south`, `redo_spiceinit_usgs.sh` (and `prepare_lro_nac.py
+--usgs-polar`) invoke `spiceinit` with `ck=usgs_polar_only.mk spk=usgs_polar_only.mk
+web=false`; otherwise they use `ck=usgs_polar_ck.mk spk=usgs_polar_spk.mk web=false`,
+reading the local polar kernels either way.
 
 Data release citation: Weller, L.A., et al., 2025, Improved camera pointing and
 spacecraft ephemeris data for Lunar Reconnaissance Orbiter Camera (LROC) Narrow

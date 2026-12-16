@@ -27,7 +27,9 @@ https://stereopipeline.readthedocs.io/en/latest/sfs_usage.html#usgs-reg
 
 The matching USGS polar SPICE kernels (CK `.bc` and SPK `.bsp`, organized by camera
 LE/RE and acquisition year) are the `usgs_polar_ck.mk` / `usgs_polar_spk.mk`
-meta-kernels referenced by the ingest scripts. They can be downloaded from the USGS
+meta-kernels referenced by the ingest scripts, or `usgs_polar_only.mk`, which the
+scripts prefer when it is present: the same list without the mission's spacecraft
+kernels (see WORKFLOW.md section 2a). They can be downloaded from the USGS
 data release (south pole item):
 https://www.sciencebase.gov/catalog/item/688a51d7d4be02367c9c1271
 

@@ -41,8 +41,14 @@ def validate_env():
     if not os.path.isdir(val):
       sys.exit(f"prepare_lro_nac.py: {name}={val} does not exist. Fix it in your "
                f".bashrc (see README step 6).")
-  SPK_MK = f"{ISISDATA}/lro_south/usgs_polar_spk.mk"
-  CK_MK = f"{ISISDATA}/lro_south/usgs_polar_ck.mk"
+  # Prefer the USGS-only meta-kernel as both spk= and ck= (see
+  # lro_south/usgs_polar_only.mk); fall back to the pair if it is absent.
+  only = f"{ISISDATA}/lro_south/usgs_polar_only.mk"
+  if os.path.isfile(only):
+    SPK_MK = CK_MK = only
+  else:
+    SPK_MK = f"{ISISDATA}/lro_south/usgs_polar_spk.mk"
+    CK_MK = f"{ISISDATA}/lro_south/usgs_polar_ck.mk"
 
 def run_cmd(cmd, env=None, cwd=None):
   print(f"Running: {cmd}")
